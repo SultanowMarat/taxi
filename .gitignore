@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+build/
+.vite/
+
+# Logs and runtime state
+logs/
+*.log
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Downloaded/generated map and routing data
+infra/osrm/data/*.osm.pbf
+infra/osrm/data/*.osrm*
+infra/map-service/tiles/
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test artifacts
+playwright-report/
+test-results/
+coverage/

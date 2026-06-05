@@ -1,0 +1,51 @@
+openapi: 3.0.3
+info:
+  title: Taxi MVP Backend API
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+paths:
+  /health:
+    get:
+      responses:
+        "200":
+          description: Backend healthcheck.
+  /api/auth/otp/send:
+    post:
+      responses:
+        "200":
+          description: Debug OTP request.
+  /api/auth/otp/verify:
+    post:
+      responses:
+        "200":
+          description: OTP verification and token issue.
+  /api/tariffs:
+    get:
+      responses:
+        "200":
+          description: Tariff list.
+  /api/orders:
+    get:
+      responses:
+        "200":
+          description: Orders visible to current user.
+    post:
+      responses:
+        "200":
+          description: Create order and dispatch to drivers.
+  /api/orders/{id}/accept:
+    post:
+      responses:
+        "200":
+          description: Atomic driver assignment.
+  /api/orders/{id}/status:
+    post:
+      responses:
+        "200":
+          description: Driver order state transition.
+  /ws:
+    get:
+      responses:
+        "101":
+          description: Binary realtime WebSocket.

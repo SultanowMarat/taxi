@@ -1,0 +1,32 @@
+openapi: 3.0.3
+info:
+  title: Taxi MVP Map Service API
+  version: 1.0.0
+servers:
+  - url: http://localhost:8090
+paths:
+  /health:
+    get:
+      responses:
+        "200":
+          description: Map-service healthcheck.
+  /api/map/version:
+    get:
+      responses:
+        "200":
+          description: Current map version.
+  /api/map/manifest:
+    get:
+      responses:
+        "200":
+          description: Tile manifest with checksums.
+  /api/map/delta:
+    get:
+      responses:
+        "200":
+          description: Changed and deleted tiles between versions.
+  /tiles/{z}/{x}/{y}.png:
+    get:
+      responses:
+        "200":
+          description: Raster tile.

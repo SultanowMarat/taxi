@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package taxi.ws;
+
+option go_package = "taxi/backend/pkg/wsproto";
+
+message LocationUpdate {
+  string driver_id = 1;
+  double lat = 2;
+  double lng = 3;
+  int64 timestamp_ms = 4;
+}
+
+message DriverLocation {
+  string driver_id = 1;
+  double lat = 2;
+  double lng = 3;
+  double speed_kmh = 4;
+  int64 timestamp_ms = 5;
+}
+
+message OrderPoint {
+  double lat = 1;
+  double lng = 2;
+  string address = 3;
+}
+
+message OrderEvent {
+  string id = 1;
+  string client_id = 2;
+  string driver_id = 3;
+  string status = 4;
+  string tariff_id = 5;
+  OrderPoint from = 6;
+  OrderPoint to = 7;
+  double fare = 8;
+}
+
+enum MessageType {
+  UNKNOWN = 0;
+  LOCATION_UPDATE = 1;
+  DRIVER_LOCATION = 2;
+  INCOMING_ORDER = 3;
+  ORDER_ASSIGNED = 4;
+  ORDER_STATUS = 5;
+  ORDER_COMPLETED = 6;
+}

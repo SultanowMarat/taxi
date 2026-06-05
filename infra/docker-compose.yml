@@ -1,0 +1,125 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: taxi
+      POSTGRES_USER: taxi
+      POSTGRES_PASSWORD: taxi123
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taxi -d taxi"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  osrm:
+    image: node:22-alpine
+    command:
+      - node
+      - -e
+      - |
+        const http=require('http');
+        const json=(res,obj)=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(obj));};
+        http.createServer((req,res)=>{
+          if(req.url.startsWith('/route/v1/driving/')) return json(res,{code:'Ok',routes:[{distance:5200,duration:720,geometry:'demo'}]});
+          if(req.url.startsWith('/table/v1/driving/')) return json(res,{code:'Ok',durations:[[0,720],[720,0]],distances:[[0,5200],[5200,0]]});
+          json(res,{ok:true,service:'osrm-compatible-mvp'});
+        }).listen(5000,'0.0.0.0');
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./osrm/data:/data
+
+  map-service:
+    build: ../map-service
+    ports:
+      - "8090:8090"
+    environment:
+      PORT: "8090"
+      MAP_STORAGE_PATH: /data/tiles
+      MAP_OSM_PATH: /data/osm/turkmenistan-latest.osm.pbf
+      LOG_FILE: /var/log/taxi/map-service.log
+    volumes:
+      - ./map-service/tiles:/data/tiles
+      - ./osrm/data:/data/osm
+      - ../logs:/var/log/taxi
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  backend:
+    build: ../backend
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      REDIS_URL: redis://redis:6379
+      OSRM_URL: http://osrm:5000
+      MAP_SERVICE_URL: http://map-service:8090
+      OTP_CODE_DEBUG: "1234"
+      LOG_FILE: /var/log/taxi/backend.log
+    volumes:
+      - ../logs:/var/log/taxi
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      osrm:
+        condition: service_started
+      map-service:
+        condition: service_started
+
+  admin:
+    build: ../admin
+    ports:
+      - "3201:3001"
+    environment:
+      VITE_API_URL: http://localhost:8080
+    depends_on:
+      backend:
+        condition: service_started
+
+  client-app:
+    build: ../client-app
+    ports:
+      - "3202:3002"
+    environment:
+      VITE_API_URL: http://localhost:8080
+      VITE_WS_URL: ws://localhost:8080
+      VITE_MAP_SERVICE_URL: http://localhost:8090
+    depends_on:
+      backend:
+        condition: service_started
+      map-service:
+        condition: service_started
+
+  driver-app:
+    build: ../driver-app
+    ports:
+      - "3203:3003"
+    environment:
+      VITE_API_URL: http://localhost:8080
+      VITE_WS_URL: ws://localhost:8080
+      VITE_MAP_SERVICE_URL: http://localhost:8090
+    depends_on:
+      backend:
+        condition: service_started
+      map-service:
+        condition: service_started
+
+volumes:
+  pgdata:
