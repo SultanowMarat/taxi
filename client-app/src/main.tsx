@@ -1,15 +1,34 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { ArrowLeft, CalendarDays, Car, Clock3, Flag, Gauge, LocateFixed, MapPin, MessageSquare, Navigation, Phone, Plus, Settings, Star, Wallet, X } from "lucide-react";
+import {
+  Car,
+  Check,
+  Clock3,
+  Flag,
+  MapPin,
+  MessageSquare,
+  Navigation,
+  Phone,
+  Settings,
+  Star,
+  Wallet
+} from "lucide-react";
 import "./styles.css";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080";
 const WS_URL = import.meta.env.VITE_WS_URL ?? "ws://localhost:8080";
 const MAP_URL = import.meta.env.VITE_MAP_SERVICE_URL ?? "http://localhost:8090";
+const ASHGABAT_CENTER = { lat: 37.9405, lng: 58.381 };
+const MAX_VISIBLE_CARS = 8;
+const SEARCH_SECONDS = 15;
+const MAP_TILE_CACHE = "taxi-map-tiles-v1";
+const MAP_TILE_DB = "taxi-map-cache";
+const MAP_TILE_STORE = "tiles";
 
-type Stage = "route" | "options" | "active";
+type Stage = "locate" | "route" | "selecting" | "options" | "active";
+type PointKind = "from" | "to";
 type UserModel = { id: string; name: string; phone: string; role: string; bonusBalance?: number };
 type Tariff = { id: string; name: string; base: number; perKm: number; perMin: number; minimum: number; imageUrl?: string };
 type Point = { lat: number; lng: number; address: string };
@@ -25,6 +44,25 @@ type Order = {
   durationMin: number;
 };
 type DriverLocation = { driverId: string; lat: number; lng: number; speedKmh: number };
+type NearbyCar = { id: string; lat: number; lng: number; bearing: number };
+type SheetDragState = { startY: number; currentY: number; dragging: boolean };
+
+const addressBook = [
+  { name: "8 мкр", lat: 37.9407, lng: 58.3807 },
+  { name: "Беркарар", lat: 37.9488, lng: 58.3822 },
+  { name: "Огузхан кочеси", lat: 37.9339, lng: 58.3794 },
+  { name: "Парк Ылхам", lat: 37.9428, lng: 58.3718 },
+  { name: "Пушкинский сквер", lat: 37.9369, lng: 58.3896 },
+  { name: "Президентский дворец", lat: 37.9307, lng: 58.3784 },
+  { name: "Ашхабад монумент", lat: 37.9452, lng: 58.3923 }
+];
+
+const fallbackTariffs: Tariff[] = [
+  { id: "standard", name: "Standart", base: 7, perKm: 1.8, perMin: 1, minimum: 20 },
+  { id: "comfort", name: "Comfort", base: 10, perKm: 2.5, perMin: 1.2, minimum: 30 },
+  { id: "vip", name: "VIP", base: 15, perKm: 4, perMin: 1.5, minimum: 40 },
+  { id: "courier", name: "Kuryer", base: 8, perKm: 2, perMin: 0.8, minimum: 25 }
+];
 
 const defaultServiceImages: Record<string, string> = {
   standard: "https://images.unsplash.com/photo-1552519507-da3b142c6e3d?auto=format&fit=crop&w=240&q=70",
@@ -40,19 +78,27 @@ function App() {
   const [selectedTariff, setSelectedTariff] = useState("standard");
   const [order, setOrder] = useState<Order | null>(null);
   const [driverLocation, setDriverLocation] = useState<DriverLocation | null>(null);
-  const [stage, setStage] = useState<Stage>("route");
-  const [routeMode, setRouteMode] = useState<"single" | "multi">("single");
+  const [stage, setStage] = useState<Stage>("locate");
+  const [editingPoint, setEditingPoint] = useState<PointKind | null>(null);
+  const [from, setFrom] = useState<Point | null>(null);
+  const [to, setTo] = useState<Point | null>(null);
   const [comment, setComment] = useState("");
+  const [searchSeconds, setSearchSeconds] = useState(SEARCH_SECONDS);
+  const [nearbyCars, setNearbyCars] = useState<NearbyCar[]>([]);
+  const [sheetCollapsed, setSheetCollapsed] = useState(false);
   const [mapReady, setMapReady] = useState(false);
   const mapEl = useRef<HTMLDivElement | null>(null);
   const leaflet = useRef<L.Map | null>(null);
   const driverMarker = useRef<L.CircleMarker | null>(null);
   const fromMarker = useRef<L.Marker | null>(null);
   const toMarker = useRef<L.Marker | null>(null);
+  const editMarker = useRef<L.Marker | null>(null);
   const routeLayer = useRef<L.Polyline | null>(null);
+  const carMarkers = useRef<L.Marker[]>([]);
 
-  const from = useMemo<Point>(() => ({ lat: 37.9339, lng: 58.3794, address: "98/2, Oguzhan (1957) köçesi" }), []);
-  const to = useMemo<Point>(() => ({ lat: 37.9488, lng: 58.3822, address: "Berkarar söwda merkezi" }), []);
+  const availableTariffs = tariffs.length > 0 ? tariffs : fallbackTariffs;
+  const tariff = availableTariffs.find((item) => item.id === selectedTariff) ?? availableTariffs[0];
+  const shownOrder = from && to ? order ?? demoOrder(from, to, tariff) : null;
 
   useEffect(() => {
     fetch(`${API_URL}/api/tariffs`).then((r) => r.json()).then(setTariffs).catch(reportError);
@@ -60,21 +106,31 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!token || !user) return;
     if (!mapEl.current || leaflet.current) return;
-    const map = L.map(mapEl.current, { zoomControl: false, attributionControl: false }).setView([37.9405, 58.381], 15);
+    const map = L.map(mapEl.current, { zoomControl: false, attributionControl: false }).setView([ASHGABAT_CENTER.lat, ASHGABAT_CENTER.lng], 15);
     leaflet.current = map;
     addRealTileLayer(map);
-    L.control.zoom({ position: "bottomright" }).addTo(map);
     setTimeout(() => {
       map.invalidateSize();
       setMapReady(true);
     }, 180);
-  }, []);
+  }, [token, user]);
 
   useEffect(() => {
     if (!leaflet.current || !mapReady) return;
     drawRoutePins();
-  }, [mapReady, stage, routeMode]);
+  }, [from, to, editingPoint, mapReady, stage]);
+
+  useEffect(() => {
+    if (!leaflet.current || !editingPoint) return;
+    const map = leaflet.current;
+    const handleMapClick = (event: L.LeafletMouseEvent) => updatePoint(editingPoint, event.latlng);
+    map.on("click", handleMapClick);
+    return () => {
+      map.off("click", handleMapClick);
+    };
+  }, [editingPoint]);
 
   useEffect(() => {
     if (!token) return;
@@ -85,6 +141,7 @@ function App() {
       if (type === 2) setDriverLocation(payload as DriverLocation);
       if (type === 4 || type === 5 || type === 6) {
         setOrder(payload as Order);
+        setSearchSeconds(0);
         setStage("active");
       }
     };
@@ -92,10 +149,24 @@ function App() {
   }, [token]);
 
   useEffect(() => {
+    if (stage !== "active" || searchSeconds <= 0 || order?.status !== "searching") return;
+    const timer = window.setInterval(() => setSearchSeconds((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearInterval(timer);
+  }, [stage, searchSeconds, order?.status]);
+
+  useEffect(() => {
+    setSheetCollapsed(false);
+  }, [stage]);
+
+  useEffect(() => {
+    drawNearbyCars();
+  }, [nearbyCars, mapReady]);
+
+  useEffect(() => {
     if (!leaflet.current || !driverLocation) return;
     const latLng: L.LatLngExpression = [driverLocation.lat, driverLocation.lng];
     if (!driverMarker.current) {
-      driverMarker.current = L.circleMarker(latLng, { radius: 9, color: "#2563eb", fillColor: "#4f5df6", fillOpacity: 1, weight: 3 }).addTo(leaflet.current);
+      driverMarker.current = L.circleMarker(latLng, { radius: 9, color: "#0f766e", fillColor: "#14b8a6", fillOpacity: 1, weight: 3 }).addTo(leaflet.current);
       return;
     }
     animateMarker(driverMarker.current, latLng);
@@ -117,15 +188,93 @@ function App() {
     if (!leaflet.current) return;
     fromMarker.current?.remove();
     toMarker.current?.remove();
+    editMarker.current?.remove();
     routeLayer.current?.remove();
-    fromMarker.current = L.marker([from.lat, from.lng], { icon: pinIcon("1") }).addTo(leaflet.current);
-    if (stage !== "route" || routeMode === "multi") {
-      toMarker.current = L.marker([to.lat, to.lng], { icon: pinIcon("2") }).addTo(leaflet.current);
-      routeLayer.current = L.polyline([[from.lat, from.lng], [to.lat, to.lng]], { color: "#4f5df6", weight: 5, opacity: 0.85 }).addTo(leaflet.current);
-      leaflet.current.fitBounds([[from.lat, from.lng], [to.lat, to.lng]], { paddingTopLeft: [40, 90], paddingBottomRight: [40, 320], maxZoom: 16 });
-    } else {
-      leaflet.current.setView([from.lat, from.lng], 16);
+    fromMarker.current = null;
+    toMarker.current = null;
+    editMarker.current = null;
+    routeLayer.current = null;
+
+    if (from && editingPoint !== "from") {
+      fromMarker.current = L.marker([from.lat, from.lng], { icon: to ? pinIcon("A") : currentLocationIcon() }).addTo(leaflet.current);
     }
+    if (to && editingPoint !== "to") {
+      toMarker.current = L.marker([to.lat, to.lng], { icon: pinIcon("B") }).addTo(leaflet.current);
+    }
+    if (from && to) {
+      routeLayer.current = L.polyline([[from.lat, from.lng], [to.lat, to.lng]], { color: "#0f766e", weight: 5, opacity: 0.86 }).addTo(leaflet.current);
+      if (stage !== "selecting") {
+        leaflet.current.fitBounds([[from.lat, from.lng], [to.lat, to.lng]], { paddingTopLeft: [44, 96], paddingBottomRight: [44, 330], maxZoom: 16 });
+      }
+    }
+    if (editingPoint) {
+      const point = editingPoint === "from" ? from : to;
+      if (!point) return;
+      editMarker.current = L.marker([point.lat, point.lng], { draggable: true, icon: pinIcon(editingPoint === "from" ? "A" : "B", true) }).addTo(leaflet.current);
+      editMarker.current.on("dragend", () => {
+        const next = editMarker.current?.getLatLng();
+        if (next) updatePoint(editingPoint, next);
+      });
+      leaflet.current.setView([point.lat, point.lng], 16);
+    }
+  }
+
+  function drawNearbyCars() {
+    if (!leaflet.current || !mapReady) return;
+    carMarkers.current.forEach((marker) => marker.remove());
+    carMarkers.current = nearbyCars.slice(0, MAX_VISIBLE_CARS).map((car) => (
+      L.marker([car.lat, car.lng], { icon: carIcon(car.bearing), keyboard: false }).addTo(leaflet.current!)
+    ));
+  }
+
+  function updatePoint(kind: PointKind, latLng: L.LatLng) {
+    const setter = kind === "from" ? setFrom : setTo;
+    setter({
+      lat: Number(latLng.lat.toFixed(6)),
+      lng: Number(latLng.lng.toFixed(6)),
+      address: addressFromPoint(latLng)
+    });
+  }
+
+  async function locateUser() {
+    const point = await currentPosition();
+    setFrom(point);
+    setStage("route");
+    setEditingPoint(null);
+    moveToPoint(point);
+  }
+
+  async function focusCurrentLocation() {
+    const point = await currentPosition();
+    setFrom(point);
+    setEditingPoint(null);
+    moveToPoint(point);
+  }
+
+  function moveToPoint(point: Point) {
+    if (!leaflet.current) return;
+    const map = leaflet.current;
+    const target = L.latLng(point.lat, point.lng);
+    const distanceMeters = map.distance(map.getCenter(), target);
+    const duration = Math.min(2.1, Math.max(1.05, distanceMeters / 2600));
+    map.panTo(target, { animate: true, duration, easeLinearity: 0.16 });
+  }
+
+  function startSelecting(kind: PointKind) {
+    const center = leaflet.current?.getCenter();
+    const fallbackPoint = kind === "from"
+      ? from ?? (center ? pointFromLatLng(center) : { lat: ASHGABAT_CENTER.lat, lng: ASHGABAT_CENTER.lng, address: nearestAddress(ASHGABAT_CENTER.lat, ASHGABAT_CENTER.lng) })
+      : to ?? (center ? pointFromLatLng(center) : { lat: ASHGABAT_CENTER.lat + 0.012, lng: ASHGABAT_CENTER.lng + 0.01, address: nearestAddress(ASHGABAT_CENTER.lat + 0.012, ASHGABAT_CENTER.lng + 0.01) });
+    if (kind === "from" && !from) setFrom(fallbackPoint);
+    if (kind === "to" && !to) setTo(fallbackPoint);
+    setEditingPoint(kind);
+    setStage("selecting");
+  }
+
+  function confirmPoint() {
+    const nextStage = editingPoint === "to" && to ? "options" : "route";
+    setEditingPoint(null);
+    setStage(nextStage);
   }
 
   async function login(phone: string, otp: string) {
@@ -140,84 +289,132 @@ function App() {
   }
 
   async function createOrder() {
-    const res = await fetch(`${API_URL}/api/orders`, {
-      method: "POST",
-      headers: authHeaders(token),
-      body: JSON.stringify({ tariffId: selectedTariff, from, to, comment })
-    });
-    const nextOrder = await res.json();
-    setOrder(nextOrder);
+    if (!from || !to) return;
+    const provisionalOrder = demoOrder(from, to, tariff);
+    setOrder(provisionalOrder);
+    setSearchSeconds(SEARCH_SECONDS);
+    setNearbyCars(generateNearbyCars(from, to));
     setStage("active");
+    try {
+      const res = await fetch(`${API_URL}/api/orders`, {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ tariffId: selectedTariff, from, to, comment })
+      });
+      if (res.ok) setOrder(await res.json());
+    } catch (error) {
+      reportError(error);
+    }
   }
 
   if (!token || !user) return <Login onLogin={login} />;
-
-  const tariff = tariffs.find((item) => item.id === selectedTariff) ?? tariffs[0];
-  const shownOrder = order ?? demoOrder(from, to, tariff);
 
   return (
     <main className="app-shell">
       <div ref={mapEl} className="map" />
       <header className="app-bar">
-        <button className="square" title="Назад" onClick={() => stage === "active" ? setStage("options") : setRouteMode("single")}><ArrowLeft size={24} /></button>
         <h1>Такси</h1>
-        <div className="bar-actions">
-          <button className="plain-icon" title="Руль"><Gauge size={25} /></button>
-          <button className="plain-icon" title="Настройки"><Settings size={25} /></button>
-        </div>
+        <button className="plain-icon" title="Настройки"><Settings size={25} /></button>
       </header>
-      <div className="map-actions left">
-        <button title="Позвонить"><Phone size={22} /></button>
-        <button title={routeMode === "single" ? "Добавить точку" : "Отменить точку"} onClick={() => setRouteMode(routeMode === "single" ? "multi" : "single")}>{routeMode === "single" ? <Navigation size={22} /> : <X size={22} />}</button>
-      </div>
-      <div className="map-actions right">
-        <button title="Мое местоположение" onClick={() => leaflet.current?.setView([from.lat, from.lng], 16)}><LocateFixed size={24} /></button>
-      </div>
-      {stage === "route" && <RouteSheet from={from} routeMode={routeMode} onModeChange={setRouteMode} onContinue={() => setStage("options")} />}
-      {stage === "options" && <OptionsSheet from={from} to={to} routeMode={routeMode} tariffs={tariffs} selectedTariff={selectedTariff} setSelectedTariff={setSelectedTariff} comment={comment} setComment={setComment} createOrder={createOrder} />}
-      {stage === "active" && <ActiveOrderSheet order={shownOrder} tariff={tariff} driverLocation={driverLocation} />}
+
+      {stage === "locate" && <StartLocateButton onLocate={focusCurrentLocation} />}
+      {stage === "route" && from && <RouteSheet from={from} to={to} collapsed={sheetCollapsed} onCollapsedChange={setSheetCollapsed} onEditPoint={startSelecting} />}
+      {stage === "selecting" && editingPoint && <PointPickerSheet point={editingPoint === "from" ? from : to} kind={editingPoint} collapsed={sheetCollapsed} onCollapsedChange={setSheetCollapsed} onConfirm={confirmPoint} />}
+      {stage === "options" && from && to && (
+        <OptionsSheet
+          from={from}
+          to={to}
+          tariffs={availableTariffs}
+          selectedTariff={selectedTariff}
+          setSelectedTariff={setSelectedTariff}
+          comment={comment}
+          setComment={setComment}
+          createOrder={createOrder}
+          collapsed={sheetCollapsed}
+          onCollapsedChange={setSheetCollapsed}
+          onEditPoint={startSelecting}
+        />
+      )}
+      {stage === "active" && shownOrder && <ActiveOrderSheet order={shownOrder} tariff={tariff} driverLocation={driverLocation} secondsLeft={searchSeconds} carsShown={nearbyCars.length} collapsed={sheetCollapsed} onCollapsedChange={setSheetCollapsed} />}
     </main>
   );
 }
 
-function RouteSheet({ from, routeMode, onModeChange, onContinue }: { from: Point; routeMode: "single" | "multi"; onModeChange: (mode: "single" | "multi") => void; onContinue: () => void }) {
+function StartLocateButton({ onLocate }: { onLocate: () => void }) {
   return (
-    <section className="bottom-sheet route-sheet">
-      <div className="grabber" />
-      <h2>Заказ</h2>
+    <button className="start-locate" title="Определить текущую локацию" onClick={onLocate}>
+      <PlatformLocationIcon />
+    </button>
+  );
+}
+
+function PlatformLocationIcon() {
+  const platform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform ?? navigator.userAgent;
+  const isApple = /iPhone|iPad|iPod|Mac/i.test(platform);
+  if (isApple) {
+    return (
+      <svg className="platform-location-icon apple" viewBox="0 0 44 44" aria-hidden="true">
+        <path d="M35.4 8.6 17.8 37.2l-3.2-13.8L4.2 17.1 35.4 8.6Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="platform-location-icon android" viewBox="0 0 44 44" aria-hidden="true">
+      <path d="M22 5.8v5.4M22 32.8v5.4M5.8 22h5.4M32.8 22h5.4" />
+      <circle cx="22" cy="22" r="10.2" />
+      <circle cx="22" cy="22" r="3.8" />
+    </svg>
+  );
+}
+
+function RouteSheet({ from, to, collapsed, onCollapsedChange, onEditPoint }: { from: Point; to: Point | null; collapsed: boolean; onCollapsedChange: (value: boolean) => void; onEditPoint: (kind: PointKind) => void }) {
+  return (
+    <BottomSheet className="route-sheet" collapsed={collapsed} onCollapsedChange={onCollapsedChange}>
       <div className="field-row">
         <MapPin size={22} />
-        <span>{from.address}, Köpetdag etraby</span>
-        <button>Карта</button>
+        <span>{from.address}</span>
+        <button title="Изменить на карте" onClick={() => onEditPoint("from")}>Карта</button>
       </div>
       <div className="field-row muted">
         <Flag size={22} />
-        <span>{routeMode === "multi" ? "Berkarar söwda merkezi" : "Куда пойти?"}</span>
-        <button>Карта</button>
+        <span>{to?.address ?? "Куда поедете?"}</span>
+        <button title="Выбрать на карте" onClick={() => onEditPoint("to")}>Карта</button>
       </div>
-      <button className="primary blue" onClick={onContinue}>Продолжить</button>
-      {routeMode === "single" && <button className="add-stop" onClick={() => onModeChange("multi")}><Plus size={18} /> Добавить точку</button>}
-    </section>
+    </BottomSheet>
+  );
+}
+
+function PointPickerSheet({ point, kind, collapsed, onCollapsedChange, onConfirm }: { point: Point | null; kind: PointKind; collapsed: boolean; onCollapsedChange: (value: boolean) => void; onConfirm: () => void }) {
+  return (
+    <BottomSheet className="picker-sheet" collapsed={collapsed} onCollapsedChange={onCollapsedChange}>
+      <div className="picker-title">
+        {kind === "from" ? <MapPin size={24} /> : <Flag size={24} />}
+        <strong>{kind === "from" ? "Текущий адрес" : "Адрес поездки"}</strong>
+      </div>
+      <p>{point?.address ?? "Точка на карте"}</p>
+      <button className="primary blue" onClick={onConfirm}><Check size={22} /> Готово</button>
+    </BottomSheet>
   );
 }
 
 function OptionsSheet(props: {
   from: Point;
   to: Point;
-  routeMode: "single" | "multi";
   tariffs: Tariff[];
   selectedTariff: string;
   setSelectedTariff: (id: string) => void;
   comment: string;
   setComment: (comment: string) => void;
   createOrder: () => void;
+  collapsed: boolean;
+  onCollapsedChange: (value: boolean) => void;
+  onEditPoint: (kind: PointKind) => void;
 }) {
   return (
-    <section className="bottom-sheet options-sheet">
-      <div className="grabber" />
+    <BottomSheet className="options-sheet" collapsed={props.collapsed} onCollapsedChange={props.onCollapsedChange}>
       <div className="address-list">
-        <div className="address-item"><span className="minus">−</span><b>1</b><span>{props.from.address}, Köpetdag etraby</span><button>Карта</button></div>
-        <div className="address-item"><span className="minus">−</span><b>2</b><span>{props.routeMode === "multi" ? props.to.address : "Не выбрано"}</span><button>Карта</button><button className="plus"><Plus size={18} /></button></div>
+        <div className="address-item"><b>A</b><span>{props.from.address}</span><button onClick={() => props.onEditPoint("from")}>Карта</button></div>
+        <div className="address-item"><b>B</b><span>{props.to.address}</span><button onClick={() => props.onEditPoint("to")}>Карта</button></div>
       </div>
       <div className="tariff-strip">
         {props.tariffs.map((item) => (
@@ -228,34 +425,100 @@ function OptionsSheet(props: {
           </button>
         ))}
       </div>
-      <label className="option-line"><MessageSquare size={24} /><input value={props.comment} onChange={(e) => props.setComment(e.target.value)} placeholder="Комментарий" /><Navigation size={19} /></label>
-      <button className="option-line"><CalendarDays size={24} /><span>Время заказа</span><strong>Сейчас</strong><Navigation size={19} /></button>
-      <button className="primary blue" onClick={props.createOrder}>Сделать заказ</button>
-    </section>
+      <label className="option-line">
+        <MessageSquare size={24} />
+        <input value={props.comment} onChange={(e) => props.setComment(e.target.value)} placeholder="Комментарий" />
+      </label>
+      <button className="primary blue" onClick={props.createOrder}>Заказать</button>
+    </BottomSheet>
   );
 }
 
-function ActiveOrderSheet({ order, tariff, driverLocation }: { order: Order; tariff?: Tariff; driverLocation: DriverLocation | null }) {
+function ActiveOrderSheet({ order, tariff, driverLocation, secondsLeft, carsShown, collapsed, onCollapsedChange }: { order: Order; tariff?: Tariff; driverLocation: DriverLocation | null; secondsLeft: number; carsShown: number; collapsed: boolean; onCollapsedChange: (value: boolean) => void }) {
+  const searching = order.status === "searching";
   return (
-    <section className="bottom-sheet active-sheet">
-      <div className="grabber" />
-      <h2>Заказ</h2>
+    <BottomSheet className="active-sheet" collapsed={collapsed} onCollapsedChange={onCollapsedChange}>
+      <div className="search-status">
+        <Clock3 size={24} />
+        <span>{searching ? "Поиск водителя" : "Водитель найден"}</span>
+        <strong>{searching ? `${secondsLeft} сек` : order.status}</strong>
+      </div>
       <strong className="price">{order.fare.toFixed(2)} TMT</strong>
       <div className="car-summary">
         <Car size={28} />
-        <span>Nissan Maxima (2018)</span>
+        <span>{searching ? `Машин рядом: ${Math.min(carsShown, MAX_VISIBLE_CARS)}` : "Nissan Maxima (2018)"}</span>
         <b><Star size={20} /> 4.9</b>
       </div>
       <div className="trip-stats">
-        <Stat icon={<Clock3 size={18} />} label="Прошло время" value={`0:11 | ${Math.ceil(order.durationMin)}:${String(Math.round((order.durationMin % 1) * 60)).padStart(2, "0")}`} />
-        <Stat icon={<Navigation size={18} />} label="Пройденный путь" value={`${order.distanceKm.toFixed(2)} km`} />
-        <Stat icon={<Gauge size={18} />} label="Скорость" value={`${Math.max(driverLocation?.speedKmh ?? 68.94, 0).toFixed(2)} km/h`} />
-        <Stat icon={<Wallet size={18} />} label="Манат" value={`${tariff?.perMin ?? 1.0}/min | ${tariff?.perKm ?? 1.8}/km`} />
+        <Stat icon={<Navigation size={18} />} label="Маршрут" value={`${order.distanceKm.toFixed(2)} km`} />
+        <Stat icon={<Clock3 size={18} />} label="Время" value={`${Math.ceil(order.durationMin)} min`} />
+        <Stat icon={<Wallet size={18} />} label="Тариф" value={`${tariff?.perMin ?? 1}/min | ${tariff?.perKm ?? 1.8}/km`} />
+        <Stat icon={<Car size={18} />} label="Скорость" value={`${Math.max(driverLocation?.speedKmh ?? 0, 0).toFixed(1)} km/h`} />
       </div>
-      <div className="driver-summary">
-        <strong>MUHAMMET<br />DB3167AH</strong>
-        <a href="tel:+99365504164">+993 (65) 50-41-64</a>
-      </div>
+      {!searching && (
+        <div className="driver-summary">
+          <strong>MUHAMMET<br />DB3167AH</strong>
+          <a href="tel:+99365504164">+993 (65) 50-41-64</a>
+        </div>
+      )}
+    </BottomSheet>
+  );
+}
+
+function BottomSheet({ className, collapsed, onCollapsedChange, children }: { className: string; collapsed: boolean; onCollapsedChange: (value: boolean) => void; children: React.ReactNode }) {
+  const [drag, setDrag] = useState<SheetDragState>({ startY: 0, currentY: 0, dragging: false });
+  const dragRef = useRef<SheetDragState>({ startY: 0, currentY: 0, dragging: false });
+  const moved = useRef(false);
+  const deltaY = Math.max(-90, Math.min(190, drag.currentY - drag.startY));
+  const dragOffset = collapsed ? Math.min(0, deltaY) : Math.max(0, deltaY);
+  const style = drag.dragging ? { "--sheet-drag": `${dragOffset}px` } as React.CSSProperties : undefined;
+
+  function finishDrag() {
+    const finalDrag = dragRef.current;
+    if (!finalDrag.dragging) return;
+    const finalDelta = finalDrag.currentY - finalDrag.startY;
+    if (finalDelta > 46) onCollapsedChange(true);
+    if (finalDelta < -32) onCollapsedChange(false);
+    const nextDrag = { startY: 0, currentY: 0, dragging: false };
+    dragRef.current = nextDrag;
+    setDrag(nextDrag);
+  }
+
+  return (
+    <section
+      className={`bottom-sheet ${className}${collapsed ? " collapsed" : ""}${drag.dragging ? " dragging" : ""}`}
+      style={style}
+      onPointerDown={(event) => {
+        const target = event.target as HTMLElement;
+        if (!target.closest(".grabber")) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        moved.current = false;
+        const nextDrag = { startY: event.clientY, currentY: event.clientY, dragging: true };
+        dragRef.current = nextDrag;
+        setDrag(nextDrag);
+      }}
+      onPointerMove={(event) => {
+        if (!dragRef.current.dragging) return;
+        if (Math.abs(event.clientY - dragRef.current.startY) > 6) moved.current = true;
+        const nextDrag = { ...dragRef.current, currentY: event.clientY };
+        dragRef.current = nextDrag;
+        setDrag(nextDrag);
+      }}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+    >
+      <button
+        className="grabber"
+        aria-label={collapsed ? "Раскрыть" : "Скрыть"}
+        onClick={() => {
+          if (moved.current) {
+            moved.current = false;
+            return;
+          }
+          onCollapsedChange(!collapsed);
+        }}
+      />
+      <div className="sheet-content">{children}</div>
     </section>
   );
 }
@@ -293,17 +556,16 @@ function Login({ onLogin }: { onLogin: (phone: string, otp: string) => Promise<v
 }
 
 function addRealTileLayer(map: L.Map) {
-  const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  const localTiles = cachedTileLayer(`${MAP_URL}/tiles/{z}/{x}/{y}.png`, {
     minZoom: 5,
     maxZoom: 19,
-    subdomains: ["a", "b", "c"],
-    attribution: "OpenStreetMap"
+    attribution: "Taxi map"
   }).addTo(map);
   let fallbackAdded = false;
-  osm.on("tileerror", () => {
+  localTiles.on("tileerror", () => {
     if (fallbackAdded) return;
     fallbackAdded = true;
-    L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+    cachedTileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
       minZoom: 5,
       maxZoom: 19,
       subdomains: ["a", "b", "c", "d"],
@@ -312,25 +574,200 @@ function addRealTileLayer(map: L.Map) {
   });
 }
 
-function pinIcon(label: string) {
+function cachedTileLayer(urlTemplate: string, options: L.TileLayerOptions) {
+  class CachedTileLayer extends L.TileLayer {
+    createTile(coords: L.Coords, done: L.DoneCallback) {
+      const tile = document.createElement("img");
+      tile.alt = "";
+      tile.decoding = "async";
+      tile.crossOrigin = "anonymous";
+      const url = this.getTileUrl(coords);
+
+      loadCachedTile(url)
+        .then((src) => {
+          tile.onload = () => done();
+          tile.onerror = () => done();
+          tile.src = src;
+        })
+        .catch(() => {
+          tile.onload = () => done();
+          tile.onerror = () => done();
+          tile.src = url;
+        });
+
+      return tile;
+    }
+  }
+
+  return new CachedTileLayer(urlTemplate, options);
+}
+
+async function loadCachedTile(url: string) {
+  const cachedBlob = await readTileBlob(url);
+  if (cachedBlob) return URL.createObjectURL(cachedBlob);
+
+  const response = await fetch(url, { cache: "force-cache" });
+  if (!response.ok) throw new Error(`Tile request failed: ${response.status}`);
+  const blob = await response.blob();
+  await writeTileBlob(url, blob, response.clone()).catch(reportError);
+  return URL.createObjectURL(blob);
+}
+
+async function readTileBlob(url: string): Promise<Blob | null> {
+  if ("caches" in window) {
+    const cache = await caches.open(MAP_TILE_CACHE);
+    const cached = await cache.match(url);
+    if (cached) return cached.blob();
+  }
+  return readTileFromIndexedDb(url);
+}
+
+async function writeTileBlob(url: string, blob: Blob, response: Response) {
+  if ("caches" in window) {
+    const cache = await caches.open(MAP_TILE_CACHE);
+    await cache.put(url, response);
+    return;
+  }
+  await writeTileToIndexedDb(url, blob);
+}
+
+function openTileDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(MAP_TILE_DB, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(MAP_TILE_STORE);
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+}
+
+async function readTileFromIndexedDb(url: string): Promise<Blob | null> {
+  if (!("indexedDB" in window)) return null;
+  const db = await openTileDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MAP_TILE_STORE, "readonly");
+    const request = tx.objectStore(MAP_TILE_STORE).get(url);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result instanceof Blob ? request.result : null);
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function writeTileToIndexedDb(url: string, blob: Blob) {
+  if (!("indexedDB" in window)) return;
+  const db = await openTileDb();
+  return new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(MAP_TILE_STORE, "readwrite");
+    tx.objectStore(MAP_TILE_STORE).put(blob, url);
+    tx.onerror = () => reject(tx.error);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+  });
+}
+
+function pinIcon(label: string, active = false) {
   return L.divIcon({
-    className: "route-pin",
+    className: active ? "route-pin active-pin" : "route-pin",
     html: `<span>${label}</span>`,
     iconSize: [34, 42],
     iconAnchor: [17, 39]
   });
 }
 
+function currentLocationIcon() {
+  const platform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform ?? navigator.userAgent;
+  const isApple = /iPhone|iPad|iPod|Mac/i.test(platform);
+  return L.divIcon({
+    className: isApple ? "current-location-marker apple" : "current-location-marker android",
+    html: "<span><i></i></span>",
+    iconSize: [42, 42],
+    iconAnchor: [21, 21]
+  });
+}
+
+function carIcon(bearing: number) {
+  return L.divIcon({
+    className: "car-marker",
+    html: `<span style="transform: rotate(${bearing}deg)"><i></i></span>`,
+    iconSize: [34, 34],
+    iconAnchor: [17, 17]
+  });
+}
+
+function currentPosition(): Promise<Point> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (point: Point) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(fallbackTimer);
+      resolve(point);
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      finish({ lat: ASHGABAT_CENTER.lat, lng: ASHGABAT_CENTER.lng, address: nearestAddress(ASHGABAT_CENTER.lat, ASHGABAT_CENTER.lng) });
+    }, 2800);
+    if (!navigator.geolocation) {
+      finish({ lat: ASHGABAT_CENTER.lat, lng: ASHGABAT_CENTER.lng, address: nearestAddress(ASHGABAT_CENTER.lat, ASHGABAT_CENTER.lng) });
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const lat = Number(position.coords.latitude.toFixed(6));
+        const lng = Number(position.coords.longitude.toFixed(6));
+        finish({ lat, lng, address: nearestAddress(lat, lng) });
+      },
+      () => finish({ lat: ASHGABAT_CENTER.lat, lng: ASHGABAT_CENTER.lng, address: nearestAddress(ASHGABAT_CENTER.lat, ASHGABAT_CENTER.lng) }),
+      { enableHighAccuracy: true, timeout: 6000, maximumAge: 15000 }
+    );
+  });
+}
+
+function addressFromPoint(latLng: L.LatLng) {
+  return nearestAddress(latLng.lat, latLng.lng);
+}
+
+function pointFromLatLng(latLng: L.LatLng): Point {
+  return { lat: Number(latLng.lat.toFixed(6)), lng: Number(latLng.lng.toFixed(6)), address: addressFromPoint(latLng) };
+}
+
+function nearestAddress(lat: number, lng: number) {
+  const nearest = addressBook.reduce((best, item) => {
+    const distance = haversine(lat, lng, item.lat, item.lng);
+    return distance < best.distance ? { name: item.name, distance } : best;
+  }, { name: addressBook[0].name, distance: Number.POSITIVE_INFINITY });
+  return nearest.name;
+}
+
+function generateNearbyCars(from: Point, to: Point): NearbyCar[] {
+  const baseLat = (from.lat + to.lat) / 2;
+  const baseLng = (from.lng + to.lng) / 2;
+  return Array.from({ length: MAX_VISIBLE_CARS }, (_, index) => {
+    const angle = (Math.PI * 2 * index) / MAX_VISIBLE_CARS;
+    const radius = 0.003 + (index % 3) * 0.0017;
+    return {
+      id: `car_${index + 1}`,
+      lat: Number((baseLat + Math.sin(angle) * radius).toFixed(6)),
+      lng: Number((baseLng + Math.cos(angle) * radius).toFixed(6)),
+      bearing: Math.round((angle * 180) / Math.PI + 35)
+    };
+  });
+}
+
 function demoOrder(from: Point, to: Point, tariff?: Tariff): Order {
+  const distanceKm = haversine(from.lat, from.lng, to.lat, to.lng);
+  const durationMin = Math.max(6, distanceKm / 32 * 60);
   return {
     id: "demo",
     status: "searching",
     tariffId: tariff?.id ?? "standard",
     from,
     to,
-    fare: tariff?.minimum ?? 23.62,
-    distanceKm: 4.97,
-    durationMin: 5.4
+    fare: price(tariff, distanceKm, durationMin),
+    distanceKm: round(distanceKm),
+    durationMin: round(durationMin)
   };
 }
 
@@ -367,6 +804,24 @@ function read<T>(key: string): T | null {
 
 function reportError(error: unknown) {
   console.error(error);
+}
+
+function haversine(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const r = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+    + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function price(tariff: Tariff | undefined, km: number, min: number) {
+  const selected = tariff ?? fallbackTariffs[0];
+  return round(Math.max(selected.minimum, selected.base + km * selected.perKm + min * selected.perMin));
+}
+
+function round(value: number) {
+  return Math.round(value * 100) / 100;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);
